@@ -10,10 +10,9 @@ import java.util.regex.Pattern;
 /**
  * Validates and normalizes the optional vehicle image field.
  *
- * <p>The project has no external object storage, so the frontend sends the image
- * as a base64 data URL. The declared MIME type is checked against the actual
- * file signature and the decoded payload is capped at 3 MB, matching the
- * frontend limit. Regular URLs are passed through unchanged.</p>
+ * <p>Base64 image data URLs are validated against the actual file signature and
+ * capped at 3 MB, matching the frontend limit. Regular URLs are passed through
+ * unchanged.</p>
  */
 public final class VehicleImageValidator {
 
@@ -118,7 +117,7 @@ public final class VehicleImageValidator {
         return lower.equals("image/jpg") ? "image/jpeg" : lower;
     }
 
-    private static String detectImageType(byte[] data) {
+    public static String detectImageType(byte[] data) {
         if (data.length >= 8
                 && (data[0] & 0xFF) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
                 && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) {

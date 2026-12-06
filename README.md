@@ -4,12 +4,12 @@ Spring Boot REST API for the **Vehicle Maintenance Scheduling and Repair Trackin
 It is the production backend for the React + Vite frontend in `../frontend`.
 
 - Java 21, Spring Boot 4, Maven
-- Spring Web MVC with Cloudflare D1 persistence over the REST API
+- Spring Web MVC and Spring Data JPA with Supabase PostgreSQL
 - Cloudflare R2 image storage (S3-compatible)
 - Spring Security with JWT (Bearer tokens) and BCrypt
 - Jakarta Bean Validation
 - Swagger / OpenAPI UI
-- JUnit 5 + Mockito + MockMvc (H2-backed D1 test adapter)
+- JUnit 5 + Mockito + MockMvc (H2-backed JPA tests)
 
 ---
 
@@ -91,14 +91,15 @@ year, `Petrol`, or `0` mileage. On update, omitted optional fields keep their st
 value, while an explicit `null` (or a blank string for text fields) clears it.
 Responses always include the optional fields, returning `null` when unset.
 
-Apply the SQLite-compatible `schema.sql` to a new Cloudflare D1 database using the
-D1 Console before starting the API. The application does not run JDBC or Hibernate
-schema migrations at startup.
+The API uses Supabase PostgreSQL through Spring Data JPA. Hibernate updates the
+schema on startup; configure the Supabase JDBC URL, username, and database password
+in the environment.
 
-The frontend uploads vehicle photos as base64 data URLs (up to **3 MB**, enforced in
-the browser). This project does **not** include external file/object storage, so the
-data URL is validated and stored directly in the `vehicles.image_url` column. The
-backend validates:
+The frontend currently uploads vehicle photos as base64 data URLs (up to **3 MB**,
+enforced in the browser); these remain supported and are stored directly in the
+`vehicles.image_url` column. For Cloudflare R2 object storage, send a multipart upload
+to `POST /api/upload` and use the returned public URL. The backend validates base64
+images as follows:
 
 - the declared MIME type is `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, or
   `image/gif`;
@@ -111,29 +112,36 @@ passed through unchanged. For object storage, send a multipart request to
 `POST /api/upload` with the `file` field; the response contains the public `url`
 stored in the vehicle's `imageUrl`.
 
-Cloudflare R2 is the configured object store. The upload endpoint accepts PNG,
-JPEG, WebP, or GIF files up to 5 MB and returns an HTTPS URL based on `R2_PUBLIC_URL`.
-Base64 data URLs already used by the frontend remain accepted for compatibility.
+Cloudflare R2 is the configured object store. The authenticated endpoint
+`POST /api/upload` accepts a multipart `file` field containing a PNG, JPEG, WebP,
+or GIF image up to **3 MB**. The backend checks the file signature, uploads the
+bytes directly to R2 under a generated object key, and returns
+`{ "url": "https://pub-95947dc96fb947c49f7009ef07c24d4f.r2.dev/<object-key>" }`.
+Set `R2_PUBLIC_URL` to that public base URL (or your bucket's public custom
+domain). Invalid files return `400`; upload failures return a JSON error and do
+not return a URL. Base64 data URLs already used by the frontend remain accepted
+for compatibility when creating or updating vehicles.
 
 ---
 
 ## Configuration
 
 Configuration is environment-driven; no production credentials are hardcoded.
-Spring Boot does **not** read a `.env` file automatically, so supply these as real
-environment variables (shell `export`, an IntelliJ run configuration, or your hosting
-platform). `.env.example` is only a reference template showing the available keys.
+The application imports an optional local `.env` file; on Render, supply the values
+as service environment variables. `.env.example` lists the deployment database and
+R2 variables.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP port |
-| `CLOUDFLARE_ACCOUNT_ID` | *(empty)* | Cloudflare account ID for D1 and R2 |
-| `CLOUDFLARE_D1_DATABASE_ID` | *(empty)* | D1 database ID |
-| `CLOUDFLARE_API_TOKEN` | *(empty)* | Cloudflare API token with D1 query permissions |
+| `SPRING_DATASOURCE_URL` | required | Supabase PostgreSQL JDBC URL (use the Supabase-provided connection details and require SSL) |
+| `SPRING_DATASOURCE_USERNAME` | required | Supabase database username from the connection details |
+| `SPRING_DATASOURCE_PASSWORD` | required | Supabase database password |
+| `CLOUDFLARE_ACCOUNT_ID` | *(empty)* | Cloudflare account ID used to construct the R2 S3 endpoint |
 | `R2_ACCESS_KEY_ID` | *(empty)* | R2 S3 access key ID |
 | `R2_SECRET_ACCESS_KEY` | *(empty)* | R2 S3 secret access key |
 | `R2_BUCKET_NAME` | *(empty)* | R2 bucket for uploaded images |
-| `R2_PUBLIC_URL` | *(empty)* | Public bucket/custom-domain base URL |
+| `R2_PUBLIC_URL` | *(empty)* | Public base URL, e.g. `https://pub-95947dc96fb947c49f7009ef07c24d4f.r2.dev` |
 | `JWT_SECRET` | development-only value | HMAC secret, **min 32 characters** |
 | `JWT_EXPIRATION_MS` | `86400000` | Token lifetime (24h) |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
@@ -146,13 +154,22 @@ platform). `.env.example` is only a reference template showing the available key
 The initial administrator is created on startup **only** when both
 `ADMIN_EMAIL` and `ADMIN_PASSWORD` are set. Change the defaults before deploying.
 
+### Supabase database connection
+
+In your Supabase project's dashboard, open **Connect** and select the JDBC connection
+details. Set `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, and
+`SPRING_DATASOURCE_PASSWORD` from those details, making sure the connection requires
+SSL. If the direct database endpoint is not reachable from Render, use the Supabase
+pooler connection details instead. Keep the URL, username, and password as separate
+Render environment variables; do not commit database credentials.
+
 ---
 
 ## Running locally
 
-No local JDBC database is required. Set Cloudflare credentials to exercise D1 and
-R2 endpoints; without them the app starts, but database/storage calls will return
-configuration errors.
+Set the Supabase datasource variables to connect to the database. R2 uploads also need
+`CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`,
+and `R2_PUBLIC_URL`; without them, image upload requests return a configuration error.
 
 ```bash
 export JWT_SECRET='replace-with-a-random-secret-at-least-32-characters-long'
@@ -162,10 +179,10 @@ export ADMIN_PASSWORD='change_me_to_a_strong_password'
 ./mvnw spring-boot:run
 ```
 
-Before using a D1 database, run the repository-root `schema.sql` in the Cloudflare
-D1 Console. For Render, deploy with the root `Dockerfile` and set the variables in
-`.env.example` in the service's Environment settings. The public keep-awake endpoint
-is `GET /api/ping` and returns `alive`.
+For Render, deploy with the root `Dockerfile` and set the database/R2 variables from
+`.env.example` in the service's Environment settings. Set `FRONTEND_URL` to the
+Cloudflare Pages origin; the API also permits `http://localhost:5173`. The public
+keep-awake endpoint is `GET /api/ping` and returns `alive`.
 
 Build a runnable jar:
 
@@ -182,8 +199,8 @@ java -jar target/vehicle-care-backend-1.0.0.jar
 ./mvnw test
 ```
 
-Tests use an in-memory H2 database through a test-only D1 adapter, so they do not
-contact Cloudflare or require a JDBC database in production. The suite covers:
+Tests use an in-memory H2 database with Spring Data JPA, so they do not contact Supabase
+or Cloudflare. The suite covers:
 
 - Registration, login, duplicate email, and password not being serialized
 - Vehicle CRUD and duplicate registration numbers
@@ -208,7 +225,7 @@ src/main/java/com/vehiclecare
 ├── entity        # Domain entities and enums
 ├── exception     # Domain exceptions + global handler
 ├── mapper        # Entity → DTO mapping
-├── repository    # Parameterized Cloudflare D1 repositories
+├── repository    # Spring Data JPA repositories
 ├── security      # JWT filter/service, security config, current-user helpers
 └── service       # Business logic and ownership checks
 ```
@@ -225,3 +242,8 @@ VITE_API_BASE_URL=http://localhost:8080/api
 
 Start the frontend (`npm run dev`) and it will use this API instead of the mock
 implementation. CORS is preconfigured for `http://localhost:5173`.
+
+For deployment, set `VITE_API_BASE_URL` in the Cloudflare Pages build environment to
+`https://<your-render-service>.onrender.com/api`. Set `FRONTEND_URL` in Render to the
+exact Cloudflare Pages origin (for example, `https://your-app.pages.dev`) so the API
+allows browser requests from the deployed frontend.

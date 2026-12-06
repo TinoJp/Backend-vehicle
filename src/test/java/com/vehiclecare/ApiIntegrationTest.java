@@ -1,16 +1,20 @@
 package com.vehiclecare;
 
 import com.jayway.jsonpath.JsonPath;
+import com.vehiclecare.exception.StorageException;
+import com.vehiclecare.service.R2StorageService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.ActiveProfiles;
-import org.springframework.context.annotation.Import;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.time.LocalDate;
 import java.util.UUID;
@@ -20,16 +24,22 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
-@Import(D1TestConfiguration.class)
 @Transactional
 class ApiIntegrationTest {
 
@@ -38,6 +48,58 @@ class ApiIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @MockitoBean
+    private R2StorageService r2StorageService;
+
+    @Test
+    void pingIsPublicAndCorsAllowsThePagesFrontend() throws Exception {
+        mockMvc.perform(get("/api/ping"))
+                .andExpect(status().isOk())
+                .andExpect(content().string("alive"));
+
+        mockMvc.perform(options("/api/ping")
+                        .header("Origin", "http://localhost:5173")
+                        .header("Access-Control-Request-Method", "GET"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:5173"));
+
+        mockMvc.perform(options("/api/ping")
+                        .header("Origin", "https://vehicle-care.pages.dev")
+                        .header("Access-Control-Request-Method", "GET"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "https://vehicle-care.pages.dev"));
+    }
+
+    @Test
+    void imageUploadRequiresAuthenticationAndReturnsPublicUrl() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "vehicle.png", "image/png", new byte[]{(byte) 0x89, 'P', 'N', 'G'});
+
+        mockMvc.perform(multipart("/api/upload").file(file))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.message").value("Authentication required. Please log in."));
+
+        Account account = register("Upload Owner", uniqueEmail());
+        String publicUrl = "https://pub-95947dc96fb947c49f7009ef07c24d4f.r2.dev/vehicle-care/test.png";
+        when(r2StorageService.uploadImage(any(MultipartFile.class))).thenReturn(publicUrl);
+
+        mockMvc.perform(multipart("/api/upload").file(file)
+                        .header("Authorization", bearer(account.token())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.url").value(publicUrl));
+
+        verify(r2StorageService).uploadImage(any(MultipartFile.class));
+
+        when(r2StorageService.uploadImage(any(MultipartFile.class)))
+                .thenThrow(new StorageException("Image upload to Cloudflare R2 failed. Please try again."));
+        mockMvc.perform(multipart("/api/upload").file(file)
+                        .header("Authorization", bearer(account.token())))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.message").value(
+                        "Image upload to Cloudflare R2 failed. Please try again."))
+                .andExpect(jsonPath("$.url").doesNotExist());
+    }
 
     @Test
     void registrationAndLoginReturnJwtWithoutPassword() throws Exception {

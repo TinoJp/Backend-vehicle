@@ -27,13 +27,16 @@ public class VehicleService {
     private final VehicleRepository vehicleRepository;
     private final UserRepository userRepository;
     private final ActivityService activityService;
+    private final R2StorageService r2StorageService;
 
     public VehicleService(VehicleRepository vehicleRepository,
                           UserRepository userRepository,
-                          ActivityService activityService) {
+                          ActivityService activityService,
+                          R2StorageService r2StorageService) {
         this.vehicleRepository = vehicleRepository;
         this.userRepository = userRepository;
         this.activityService = activityService;
+        this.r2StorageService = r2StorageService;
     }
 
     @Transactional(readOnly = true)

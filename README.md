@@ -4,12 +4,12 @@ Spring Boot REST API for the **Vehicle Maintenance Scheduling and Repair Trackin
 It is the production backend for the React + Vite frontend in `../frontend`.
 
 - Java 21, Spring Boot 4, Maven
-- Spring Web MVC, Spring Data JPA / Hibernate
-- PostgreSQL
+- Spring Web MVC with Cloudflare D1 persistence over the REST API
+- Cloudflare R2 image storage (S3-compatible)
 - Spring Security with JWT (Bearer tokens) and BCrypt
 - Jakarta Bean Validation
 - Swagger / OpenAPI UI
-- JUnit 5 + Mockito + MockMvc (H2 in PostgreSQL mode for tests)
+- JUnit 5 + Mockito + MockMvc (H2-backed D1 test adapter)
 
 ---
 
@@ -22,6 +22,8 @@ The frontend calls the API with a base URL that already includes `/api`
 | --- | --- | --- | --- |
 | POST | `/api/auth/register` | Public | Register a customer, returns `{ token, user }` |
 | POST | `/api/auth/login` | Public | Log in, returns `{ token, user }` |
+| GET | `/api/ping` | Public | Render keep-awake health check (`alive`) |
+| POST | `/api/upload` | Authenticated | Upload a multipart image to R2 and return its public URL |
 | GET | `/api/admin/users` | Admin | List all accounts |
 | PUT | `/api/users/{id}` | Owner / Admin | Update `fullName`, `phone`, `address` |
 | PUT | `/api/users/{id}/password` | Owner / Admin | Change password |
@@ -89,9 +91,9 @@ year, `Petrol`, or `0` mileage. On update, omitted optional fields keep their st
 value, while an explicit `null` (or a blank string for text fields) clears it.
 Responses always include the optional fields, returning `null` when unset.
 
-Existing installations are migrated in place on startup. The migration only drops
-obsolete `NOT NULL` constraints and converts legacy empty image/location strings to
-`null`; it does not delete or rewrite any other vehicle data.
+Apply the SQLite-compatible `schema.sql` to a new Cloudflare D1 database using the
+D1 Console before starting the API. The application does not run JDBC or Hibernate
+schema migrations at startup.
 
 The frontend uploads vehicle photos as base64 data URLs (up to **3 MB**, enforced in
 the browser). This project does **not** include external file/object storage, so the
@@ -105,14 +107,13 @@ backend validates:
 
 Requests with a non-image payload or an oversized image return `400` with
 `{ "message": "..." }`. Plain URLs (for example a CDN link) are also accepted and
-passed through unchanged.
+passed through unchanged. For object storage, send a multipart request to
+`POST /api/upload` with the `file` field; the response contains the public `url`
+stored in the vehicle's `imageUrl`.
 
-> **Production note:** storing multi-megabyte base64 strings in PostgreSQL is
-> convenient for local development but not ideal at scale. For production, upload
-> images to object storage (S3, Azure Blob, Cloudinary, etc.), store the resulting
-> HTTPS URL in `imageUrl`, and keep the same request/response shape. The column is
-> sized to accommodate current base64 uploads; object storage avoids the extra
-> database size and read cost.
+Cloudflare R2 is the configured object store. The upload endpoint accepts PNG,
+JPEG, WebP, or GIF files up to 5 MB and returns an HTTPS URL based on `R2_PUBLIC_URL`.
+Base64 data URLs already used by the frontend remain accepted for compatibility.
 
 ---
 
@@ -126,13 +127,17 @@ platform). `.env.example` is only a reference template showing the available key
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP port |
-| `DB_URL` | `jdbc:postgresql://localhost:5432/vehicle_care` | PostgreSQL JDBC URL |
-| `DB_USERNAME` | `postgres` | Database user |
-| `DB_PASSWORD` | `12345` | Database password (local dev default — override in production) |
-| `JPA_DDL_AUTO` | `update` | Hibernate schema strategy |
+| `CLOUDFLARE_ACCOUNT_ID` | *(empty)* | Cloudflare account ID for D1 and R2 |
+| `CLOUDFLARE_D1_DATABASE_ID` | *(empty)* | D1 database ID |
+| `CLOUDFLARE_API_TOKEN` | *(empty)* | Cloudflare API token with D1 query permissions |
+| `R2_ACCESS_KEY_ID` | *(empty)* | R2 S3 access key ID |
+| `R2_SECRET_ACCESS_KEY` | *(empty)* | R2 S3 secret access key |
+| `R2_BUCKET_NAME` | *(empty)* | R2 bucket for uploaded images |
+| `R2_PUBLIC_URL` | *(empty)* | Public bucket/custom-domain base URL |
 | `JWT_SECRET` | development-only value | HMAC secret, **min 32 characters** |
 | `JWT_EXPIRATION_MS` | `86400000` | Token lifetime (24h) |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
+| `FRONTEND_URL` | *(empty)* | Deployed React app origin; added to global CORS allowlist |
 | `ADMIN_EMAIL` | *(empty)* | Bootstrap admin email |
 | `ADMIN_PASSWORD` | *(empty)* | Bootstrap admin password (min 8 chars) |
 | `ADMIN_FULL_NAME` | `System Administrator` | Bootstrap admin name |
@@ -145,25 +150,22 @@ The initial administrator is created on startup **only** when both
 
 ## Running locally
 
-Prerequisite: a running PostgreSQL database. Create the database first:
+No local JDBC database is required. Set Cloudflare credentials to exercise D1 and
+R2 endpoints; without them the app starts, but database/storage calls will return
+configuration errors.
 
 ```bash
-createdb vehicle_care
-# or: psql -c "CREATE DATABASE vehicle_care;"
-```
-
-Then start the API:
-
-```bash
-export DB_URL=jdbc:postgresql://localhost:5432/vehicle_care
-export DB_USERNAME=postgres
-export DB_PASSWORD=12345
 export JWT_SECRET='replace-with-a-random-secret-at-least-32-characters-long'
 export ADMIN_EMAIL='admin@vehiclecare.local'
 export ADMIN_PASSWORD='change_me_to_a_strong_password'
 
 ./mvnw spring-boot:run
 ```
+
+Before using a D1 database, run the repository-root `schema.sql` in the Cloudflare
+D1 Console. For Render, deploy with the root `Dockerfile` and set the variables in
+`.env.example` in the service's Environment settings. The public keep-awake endpoint
+is `GET /api/ping` and returns `alive`.
 
 Build a runnable jar:
 
@@ -180,9 +182,8 @@ java -jar target/vehicle-care-backend-1.0.0.jar
 ./mvnw test
 ```
 
-Tests use an in-memory H2 database in PostgreSQL compatibility mode
-(`src/test/resources/application-test.properties`), so they do not require a
-PostgreSQL server. The suite covers:
+Tests use an in-memory H2 database through a test-only D1 adapter, so they do not
+contact Cloudflare or require a JDBC database in production. The suite covers:
 
 - Registration, login, duplicate email, and password not being serialized
 - Vehicle CRUD and duplicate registration numbers
@@ -204,10 +205,10 @@ src/main/java/com/vehiclecare
 ├── config        # OpenAPI, admin bootstrap
 ├── controller    # REST endpoints
 ├── dto           # Request/response records
-├── entity        # JPA entities and enums
+├── entity        # Domain entities and enums
 ├── exception     # Domain exceptions + global handler
 ├── mapper        # Entity → DTO mapping
-├── repository    # Spring Data JPA repositories
+├── repository    # Parameterized Cloudflare D1 repositories
 ├── security      # JWT filter/service, security config, current-user helpers
 └── service       # Business logic and ownership checks
 ```
